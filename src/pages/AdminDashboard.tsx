@@ -322,13 +322,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStore })
   // Handlers for Dynamic Categories
   const handleAddCategory = async (categoryData: Partial<Category> | string) => {
     const res = await categoryService.addCategory(categoryData);
-    if (res.success) {
-      const [updatedCats, updatedProds] = await Promise.all([
-        categoryService.getAllCategoriesAdmin(),
-        productService.getAllProductsAdmin(),
-      ]);
-      setCategories(updatedCats);
-      setProducts(updatedProds);
+    if (res.success && res.category) {
+      try {
+        const [updatedCats, updatedProds] = await Promise.all([
+          categoryService.getAllCategoriesAdmin(),
+          productService.getAllProductsAdmin(),
+        ]);
+        const hasNewCat = updatedCats.some(
+          (c) =>
+            c.id === res.category!.id ||
+            c.name.trim().toLowerCase() === res.category!.name.trim().toLowerCase()
+        );
+        setCategories(hasNewCat ? updatedCats : [...updatedCats, res.category!]);
+        setProducts(updatedProds);
+      } catch (refreshErr) {
+        console.error('[AdminDashboard.handleAddCategory] Post-create refresh failed:', refreshErr);
+        setCategories((prev) => {
+          const exists = prev.some(
+            (c) =>
+              c.id === res.category!.id ||
+              c.name.trim().toLowerCase() === res.category!.name.trim().toLowerCase()
+          );
+          return exists ? prev : [...prev, res.category!];
+        });
+      }
     }
     return res;
   };

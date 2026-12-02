@@ -1167,6 +1167,65 @@ export function generateCategorySlug(name: string): string {
   return cleaned || `cat-${Date.now()}`;
 }
 
+function generateUuidV4(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function isValidUuid(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.trim())
+  );
+}
+
+function formatCategorySupabaseError(error: {
+  code?: string;
+  message?: string;
+  details?: string;
+  hint?: string;
+}): string {
+  const code = error.code || '';
+  const msg = error.message || 'অজানা ডাটাবেজ ত্রুটি';
+  const details = error.details ? ` (${error.details})` : '';
+  const lower = `${msg} ${error.details || ''}`.toLowerCase();
+
+  if (code === '42501' || lower.includes('row-level security') || lower.includes('permission denied')) {
+    return `ডাটাবেজে ক্যাটাগরি যুক্ত করার অনুমতি মেলেনি (RLS 42501): ${msg}`;
+  }
+  if (code === '23505' || lower.includes('duplicate key')) {
+    if (lower.includes('slug')) {
+      return `এই স্লাগ (slug) দিয়ে ইতিমধ্যেই একটি ক্যাটাগরি রয়েছে: ${msg}${details}`;
+    }
+    return `এই নামের ক্যাটাগরি ইতিমধ্যেই বিদ্যমান: ${msg}${details}`;
+  }
+  if (code === '23502' || lower.includes('not-null')) {
+    return `ডাটাবেজের আবশ্যকীয় কলাম অনুপস্থিত (NOT NULL): ${msg}${details}`;
+  }
+  if (code === '22P02' || lower.includes('invalid input syntax')) {
+    return `ডাটাবেজ কলামের ডেটা ফরম্যাট সঠিক নয় (${code}): ${msg}`;
+  }
+  if (code === 'PGRST204' || code === '42703') {
+    return `ডাটাবেজ টেবিলে কলাম পাওয়া যায়নি (${code}): ${msg}`;
+  }
+
+  return `${msg}${details}${code ? ` [Code: ${code}]` : ''}`;
+}
+
 export const categoryService = {
   // Public active categories (ordered by displayOrder)
   async getActiveCategories(): Promise<Category[]> {
@@ -1269,25 +1328,47 @@ export const categoryService = {
 
     const trimmedName = (payload.name || '').trim();
     if (!trimmedName) {
-      return { success: false, error: 'ক্যাটাগরির নাম দিন' };
+      return { success: false, error: 'ক্যাটাগরির ইংরেজি নাম দিন' };
     }
 
+    const trimmedBengaliName =
+      typeof payload.bengaliName === 'string' && payload.bengaliName.trim()
+        ? payload.bengaliName.trim()
+        : null;
+
     const generatedSlug = generateCategorySlug(trimmedName);
-    const rawSlug = (payload.slug && payload.slug.trim()) ? payload.slug.trim() : generatedSlug;
+    const rawSlug = typeof payload.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : generatedSlug;
     const finalSlug = rawSlug
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/g, '-')
       .replace(/^-+|-+$/g, '') || generatedSlug;
 
+    const categoryUuid = isValidUuid(payload.id) ? payload.id.trim() : generateUuidV4();
+    const resolvedIcon =
+      typeof payload.icon === 'string' && payload.icon.trim() ? payload.icon.trim() : 'Layers';
+    const resolvedImage =
+      typeof payload.image === 'string' && payload.image.trim() ? payload.image.trim() : null;
+    const resolvedDescription =
+      typeof payload.description === 'string' && payload.description.trim()
+        ? payload.description.trim()
+        : null;
+    const resolvedIsActive = payload.isActive !== undefined ? Boolean(payload.isActive) : true;
+
     // 1. When Supabase is configured, execute on Supabase first
     if (isSupabaseConfigured && supabase) {
       try {
         // Ensure active authenticated session before issuing protected mutation
-        const { data: sessionData } = await supabase.auth.getSession();
+        const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+        if (sessionErr) {
+          console.error('[categoryService.addCategory] getSession error:', sessionErr);
+        }
         let activeUser = sessionData?.session?.user;
 
         if (!activeUser) {
-          const { data: refreshed } = await supabase.auth.refreshSession();
+          const { data: refreshed, error: refreshErr } = await supabase.auth.refreshSession();
+          if (refreshErr) {
+            console.error('[categoryService.addCategory] refreshSession error:', refreshErr);
+          }
           activeUser = refreshed?.session?.user;
         }
 
@@ -1298,16 +1379,53 @@ export const categoryService = {
           };
         }
 
-        // Do NOT pass a slug string to UUID column! Let Supabase gen_random_uuid() generate the UUID.
+        // Prevent case-insensitive duplicate name or slug before INSERT
+        const { data: existingRows, error: checkError } = await supabase
+          .from('categories')
+          .select('id, name, slug, display_order');
+
+        if (checkError) {
+          console.error('[categoryService.addCategory] Duplicate check error:', checkError);
+        } else if (Array.isArray(existingRows)) {
+          const nameDup = existingRows.find(
+            (row) => typeof row.name === 'string' && row.name.trim().toLowerCase() === trimmedName.toLowerCase()
+          );
+          if (nameDup) {
+            return {
+              success: false,
+              error: `"${nameDup.name}" নামের ক্যাটাগরি ইতিমধ্যেই বিদ্যমান`,
+            };
+          }
+
+          const slugDup = existingRows.find(
+            (row) => typeof row.slug === 'string' && row.slug.trim().toLowerCase() === finalSlug.toLowerCase()
+          );
+          if (slugDup) {
+            return {
+              success: false,
+              error: `একই স্লাগ ("${finalSlug}") ইতিমধ্যেই "${slugDup.name}" ক্যাটাগরিতে ব্যবহৃত হয়েছে`,
+            };
+          }
+        }
+
+        const maxOrder = Array.isArray(existingRows)
+          ? existingRows.reduce((max, row) => Math.max(max, Number(row.display_order) || 0), 0)
+          : 0;
+        const resolvedDisplayOrder =
+          payload.displayOrder !== undefined && Number.isFinite(Number(payload.displayOrder))
+            ? Number(payload.displayOrder)
+            : maxOrder + 1;
+
         const insertPayload: Record<string, unknown> = {
+          id: categoryUuid,
           name: trimmedName,
-          bengali_name: payload.bengaliName?.trim() || null,
+          bengali_name: trimmedBengaliName,
           slug: finalSlug,
-          icon: payload.icon || 'Layers',
-          image: payload.image || null,
-          description: payload.description || null,
-          is_active: payload.isActive !== undefined ? payload.isActive : true,
-          display_order: payload.displayOrder !== undefined ? Number(payload.displayOrder) : 0,
+          icon: resolvedIcon,
+          image: resolvedImage,
+          description: resolvedDescription,
+          is_active: resolvedIsActive,
+          display_order: resolvedDisplayOrder,
         };
 
         const { data, error } = await supabase
@@ -1317,17 +1435,25 @@ export const categoryService = {
           .single();
 
         if (error) {
-          console.error('Supabase category insert error:', error);
-          if (error.code === '42501') {
-            return {
-              success: false,
-              error: 'ডাটাবেজে ক্যাটাগরি যুক্ত করার অনুমতি মেলেনি (RLS Policy: 42501)। আপনার অ্যাকাউন্টটি Supabase-এর \'admin_users\' টেবিলে সক্রিয় অ্যাডমিন (is_active = true) হিসেবে অনুমোদিত কিনা এবং RLS Policy কার্যকর হয়েছে কিনা যাচাই করুন।',
-            };
-          }
-          if (error.code === '23505') {
-            return { success: false, error: 'এই নামের ক্যাটাগরি ইতিমধ্যে বিদ্যমান' };
-          }
-          return { success: false, error: error.message };
+          console.error('[categoryService.addCategory] Supabase insert error:', {
+            code: error.code,
+            message: error.message,
+            details: error.details,
+            hint: error.hint,
+            insertPayload,
+          });
+          return {
+            success: false,
+            error: formatCategorySupabaseError(error),
+          };
+        }
+
+        if (!data) {
+          console.error('[categoryService.addCategory] Insert succeeded without returned row', insertPayload);
+          return {
+            success: false,
+            error: 'ক্যাটাগরি ইনসার্ট হয়েছে কিন্তু ডাটাবেজ থেকে রেকর্ড ফেরত পাওয়া যায়নি।',
+          };
         }
 
         // Also sync to local backend for cache / offline resilience
@@ -1336,9 +1462,15 @@ export const categoryService = {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              ...payload,
               id: data.id,
+              name: data.name,
+              bengaliName: data.bengali_name || undefined,
               slug: data.slug,
+              icon: data.icon || resolvedIcon,
+              image: data.image || undefined,
+              description: data.description || undefined,
+              isActive: data.is_active !== undefined ? Boolean(data.is_active) : true,
+              displayOrder: data.display_order !== undefined ? Number(data.display_order) : resolvedDisplayOrder,
             }),
           });
         } catch {
@@ -1347,7 +1479,8 @@ export const categoryService = {
 
         return { success: true, category: mapDbCategoryToCategory(data), error: null };
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'ডাটাবেজ সংযোগে সমস্যা';
+        console.error('[categoryService.addCategory] Unexpected Supabase exception:', err);
+        const msg = err instanceof Error ? err.message : 'ডাটাবেজ সংযোগে অজানা সমস্যা হয়েছে';
         return { success: false, error: msg };
       }
     }
@@ -1357,17 +1490,75 @@ export const categoryService = {
       const res = await fetch('/api/categories', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          id: categoryUuid,
+          name: trimmedName,
+          bengaliName: trimmedBengaliName || undefined,
+          slug: finalSlug,
+          icon: resolvedIcon,
+          image: resolvedImage || undefined,
+          description: resolvedDescription || undefined,
+          isActive: resolvedIsActive,
+          displayOrder:
+            payload.displayOrder !== undefined && Number.isFinite(Number(payload.displayOrder))
+              ? Number(payload.displayOrder)
+              : undefined,
+        }),
       });
 
+      const contentType = res.headers.get('content-type') || '';
+
       if (res.ok) {
+        if (!contentType.includes('application/json')) {
+          const textBody = await res.text().catch(() => '');
+          console.error('[categoryService.addCategory] Unexpected non-JSON 200 response from /api/categories:', {
+            status: res.status,
+            contentType,
+            preview: textBody.slice(0, 200),
+          });
+          return {
+            success: false,
+            error: 'ক্যাটাগরি API থেকে সঠিক JSON উত্তর পাওয়া যায়নি (সার্ভার বা Supabase কনফিগারেশন যাচাই করুন)।',
+          };
+        }
+
         const data = await res.json();
+        if (!data?.category || !data.category.name) {
+          console.error('[categoryService.addCategory] API succeeded without category object:', data);
+          return {
+            success: false,
+            error: data?.error || 'সার্ভার থেকে তৈরি করা ক্যাটাগরির তথ্য ফেরত আসেনি।',
+          };
+        }
         return { success: true, category: data.category, error: null };
       } else {
-        const errData = await res.json().catch(() => ({}));
-        return { success: false, error: errData.error || 'ক্যাটাগরি তৈরি ব্যর্থ হয়েছে' };
+        let serverError = '';
+        if (contentType.includes('application/json')) {
+          const errData = await res.json().catch(() => ({}));
+          serverError = errData?.error || errData?.message || '';
+          console.error('[categoryService.addCategory] API JSON error:', {
+            status: res.status,
+            statusText: res.statusText,
+            errData,
+          });
+        } else {
+          const rawText = await res.text().catch(() => '');
+          console.error('[categoryService.addCategory] API HTTP error:', {
+            status: res.status,
+            statusText: res.statusText,
+            preview: rawText.slice(0, 200),
+          });
+        }
+
+        return {
+          success: false,
+          error:
+            serverError ||
+            `ক্যাটাগরি তৈরি করা যায়নি (HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''})`,
+        };
       }
     } catch (err: unknown) {
+      console.error('[categoryService.addCategory] Network/fetch exception:', err);
       const msg = err instanceof Error ? err.message : 'সার্ভারে সংযোগ করা সম্ভব হয়নি';
       return { success: false, error: msg };
     }

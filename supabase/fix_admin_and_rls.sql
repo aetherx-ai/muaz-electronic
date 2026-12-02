@@ -85,6 +85,18 @@ CREATE TABLE IF NOT EXISTS public.categories (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
 
+-- Backward-compatible column & UUID default migration for pre-existing categories tables
+ALTER TABLE public.categories ALTER COLUMN id SET DEFAULT gen_random_uuid();
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS bengali_name TEXT;
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS slug TEXT;
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS icon TEXT DEFAULT 'Layers';
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS image TEXT;
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS description TEXT;
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS display_order INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now());
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now());
+
 ALTER TABLE public.categories ENABLE ROW LEVEL SECURITY;
 
 -- Cleanly drop all pre-existing policies on categories to eliminate stale/conflicting rules

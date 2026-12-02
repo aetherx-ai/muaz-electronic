@@ -454,52 +454,105 @@ app.get('/api/categories/admin', (_req: Request, res: Response) => {
 });
 
 // 3. Create a new category
-app.post('/api/categories', (req: Request, res: Response) => {
-  const { name, bengaliName, icon, image, description } = req.body;
-  if (!name || typeof name !== 'string' || !name.trim()) {
-    return res.status(400).json({ error: 'ক্যাটাগরির নাম অবশ্যই দিতে হবে' });
+app.post('/api/categories', async (req: Request, res: Response) => {
+  try {
+    const result = await withDbLock(() => {
+      const { name, bengaliName, slug: rawSlug, icon, image, description, isActive, displayOrder } = req.body || {};
+      if (!name || typeof name !== 'string' || !name.trim()) {
+        return { status: 400, body: { error: 'ক্যাটাগরির ইংরেজি নাম অবশ্যই দিতে হবে' } };
+      }
+
+      const trimmedName = name.trim();
+      const trimmedBengali =
+        typeof bengaliName === 'string' && bengaliName.trim() ? bengaliName.trim() : undefined;
+
+      const generatedSlug =
+        trimmedName
+          .toLowerCase()
+          .replace(/[^\w\s-]/g, '')
+          .replace(/[\s_-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || `cat-${Date.now()}`;
+
+      const finalSlug =
+        typeof rawSlug === 'string' && rawSlug.trim()
+          ? rawSlug
+              .trim()
+              .toLowerCase()
+              .replace(/[^a-z0-9_-]+/g, '-')
+              .replace(/^-+|-+$/g, '') || generatedSlug
+          : generatedSlug;
+
+      const db = readDb();
+
+      const existingName = db.categories.find(
+        (c) => c.name.trim().toLowerCase() === trimmedName.toLowerCase()
+      );
+      if (existingName) {
+        return {
+          status: 400,
+          body: { error: `"${existingName.name}" নামের ক্যাটাগরি ইতিমধ্যেই বিদ্যমান` },
+        };
+      }
+
+      const existingSlug = db.categories.find(
+        (c) => (c.slug || '').trim().toLowerCase() === finalSlug.toLowerCase()
+      );
+      if (existingSlug) {
+        return {
+          status: 400,
+          body: { error: `একই স্লাগ ("${finalSlug}") ইতিমধ্যেই "${existingSlug.name}" ক্যাটাগরিতে ব্যবহৃত হয়েছে` },
+        };
+      }
+
+      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+      const resolvedId =
+        typeof req.body?.id === 'string' && uuidRegex.test(req.body.id.trim())
+          ? req.body.id.trim()
+          : crypto.randomUUID();
+
+      const maxOrder = db.categories.reduce((max, c) => Math.max(max, c.displayOrder || 0), 0);
+      const resolvedOrder =
+        displayOrder !== undefined && Number.isFinite(Number(displayOrder))
+          ? Number(displayOrder)
+          : maxOrder + 1;
+      const now = new Date().toISOString();
+
+      const newCategory: CategoryRecord = {
+        id: resolvedId,
+        name: trimmedName,
+        bengaliName: trimmedBengali,
+        slug: finalSlug,
+        icon: typeof icon === 'string' && icon.trim() ? icon.trim() : 'Layers',
+        image: typeof image === 'string' && image.trim() ? image.trim() : undefined,
+        description:
+          typeof description === 'string' && description.trim() ? description.trim() : undefined,
+        isActive: typeof isActive === 'boolean' ? isActive : true,
+        displayOrder: resolvedOrder,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      db.categories.push(newCategory);
+      writeDb(db);
+
+      return {
+        status: 201,
+        body: {
+          category: {
+            ...newCategory,
+            productCount: 0,
+          },
+          success: true,
+        },
+      };
+    });
+
+    return res.status(result.status).json(result.body);
+  } catch (err: unknown) {
+    console.error('[POST /api/categories] Failed:', err);
+    const msg = err instanceof Error ? err.message : 'সার্ভারে ক্যাটাগরি সংরক্ষণ করা যায়নি';
+    return res.status(500).json({ error: msg });
   }
-
-  const trimmedName = name.trim();
-  const db = readDb();
-
-  const existing = db.categories.find(
-    (c) => c.name.toLowerCase() === trimmedName.toLowerCase()
-  );
-  if (existing) {
-    return res.status(400).json({ error: 'এই নামের ক্যাটাগরি ইতিমধ্যে বিদ্যমান' });
-  }
-
-  const slug = trimmedName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || `cat-${Date.now()}`;
-  const maxOrder = db.categories.reduce((max, c) => Math.max(max, c.displayOrder || 0), 0);
-  const now = new Date().toISOString();
-
-  const newCategory: CategoryRecord = {
-    id: (typeof req.body.id === 'string' && req.body.id.trim())
-      ? req.body.id.trim()
-      : crypto.randomUUID(),
-    name: trimmedName,
-    bengaliName: bengaliName ? String(bengaliName).trim() : undefined,
-    slug,
-    icon: icon ? String(icon).trim() : 'Layers',
-    image: image ? String(image).trim() : undefined,
-    description: description ? String(description).trim() : undefined,
-    isActive: true,
-    displayOrder: maxOrder + 1,
-    createdAt: now,
-    updatedAt: now,
-  };
-
-  db.categories.push(newCategory);
-  writeDb(db);
-
-  return res.status(201).json({
-    category: {
-      ...newCategory,
-      productCount: 0,
-    },
-    success: true,
-  });
 });
 
 // 4. Update an existing category (Requirement 8: cascading rename)

@@ -225,6 +225,80 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   const descTextareaRef = useRef<HTMLTextAreaElement>(null);
   const initializedKeyRef = useRef<string | null>(null);
   const submitLockRef = useRef<boolean>(false);
+  const inlineCatLockRef = useRef<boolean>(false);
+
+  const handleSaveInlineCategory = async () => {
+    if (inlineCatLockRef.current || isCreatingCategory) return;
+
+    const cleanName = inlineCatName.trim();
+    const cleanBengali = inlineCatBengali.trim();
+
+    if (!cleanName) {
+      setInlineCatError('ক্যাটাগরির ইংরেজি নাম দিন');
+      return;
+    }
+
+    const candidateSlug = slugifyText(cleanName);
+    const duplicateCat = categories.find((cat) => {
+      if (typeof cat === 'string') {
+        return cat.trim().toLowerCase() === cleanName.toLowerCase();
+      }
+      const existingName = cat.name.trim().toLowerCase();
+      const existingSlug = (cat.slug || '').trim().toLowerCase();
+      return (
+        existingName === cleanName.toLowerCase() ||
+        (candidateSlug && existingSlug && existingSlug === candidateSlug)
+      );
+    });
+
+    if (duplicateCat) {
+      const existingLabel = typeof duplicateCat === 'string' ? duplicateCat : duplicateCat.name;
+      setInlineCatError(`"${existingLabel}" ক্যাটাগরি ইতিমধ্যেই বিদ্যমান। তালিকা থেকে সিলেক্ট করুন।`);
+      return;
+    }
+
+    if (!onAddCategory) {
+      setInlineCatError('ক্যাটাগরি তৈরি করার সার্ভিস পাওয়া যায়নি।');
+      return;
+    }
+
+    inlineCatLockRef.current = true;
+    setIsCreatingCategory(true);
+    setInlineCatError(null);
+
+    try {
+      const res = await onAddCategory({
+        name: cleanName,
+        bengaliName: cleanBengali || undefined,
+        icon: 'Layers',
+        isActive: true,
+      });
+
+      if (res.success && res.category) {
+        setCategory(res.category.name);
+        setErrors((prev) => {
+          if (!prev.category) return prev;
+          const next = { ...prev };
+          delete next.category;
+          return next;
+        });
+        setInlineCatName('');
+        setInlineCatBengali('');
+        setInlineCatError(null);
+        setIsInlineCategoryOpen(false);
+      } else {
+        console.error('[ProductFormModal] Quick Add Category failed:', res);
+        setInlineCatError(res.error || 'অজানা কারণে ক্যাটাগরি তৈরি ব্যর্থ হয়েছে');
+      }
+    } catch (err: unknown) {
+      console.error('[ProductFormModal] Quick Add Category exception:', err);
+      const errMsg = err instanceof Error ? err.message : 'ক্যাটাগরি তৈরি করতে ত্রুটি হয়েছে';
+      setInlineCatError(errMsg);
+    } finally {
+      inlineCatLockRef.current = false;
+      setIsCreatingCategory(false);
+    }
+  };
 
   const useClothingSizes = useMemo(
     () => CLOTHING_SIZES.some((sz) => Boolean(sizeInventoryState[sz]?.enabled)),
@@ -1387,14 +1461,32 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                   <input
                     type="text"
                     value={inlineCatName}
-                    onChange={(e) => setInlineCatName(e.target.value)}
+                    onChange={(e) => {
+                      setInlineCatName(e.target.value);
+                      if (inlineCatError) setInlineCatError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleSaveInlineCategory();
+                      }
+                    }}
                     placeholder="English Name (e.g. Polo T-Shirts) *"
                     className="px-3 py-2 text-xs bg-white border border-slate-300 rounded-[8px] text-slate-900 focus:outline-none focus:border-[#16A34A]"
                   />
                   <input
                     type="text"
                     value={inlineCatBengali}
-                    onChange={(e) => setInlineCatBengali(e.target.value)}
+                    onChange={(e) => {
+                      setInlineCatBengali(e.target.value);
+                      if (inlineCatError) setInlineCatError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleSaveInlineCategory();
+                      }
+                    }}
                     placeholder="বাংলা নাম (যেমন: পোলো টি-শার্ট)"
                     className="px-3 py-2 text-xs bg-white border border-slate-300 rounded-[8px] text-slate-900 focus:outline-none focus:border-[#16A34A] font-bengali"
                   />
@@ -1403,36 +1495,18 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                 <div className="flex items-center justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => setIsInlineCategoryOpen(false)}
+                    onClick={() => {
+                      setIsInlineCategoryOpen(false);
+                      setInlineCatError(null);
+                    }}
                     className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="button"
-                    onClick={async () => {
-                      if (!inlineCatName.trim()) {
-                        setInlineCatError('ক্যাটাগরির নাম দিন');
-                        return;
-                      }
-                      if (!onAddCategory) return;
-                      setIsCreatingCategory(true);
-                      setInlineCatError(null);
-                      const res = await onAddCategory({
-                        name: inlineCatName.trim(),
-                        bengaliName: inlineCatBengali.trim() || undefined,
-                        icon: 'Layers',
-                        isActive: true,
-                      });
-                      setIsCreatingCategory(false);
-                      if (res.success && res.category) {
-                        setCategory(res.category.name);
-                        setInlineCatName('');
-                        setInlineCatBengali('');
-                        setIsInlineCategoryOpen(false);
-                      } else {
-                        setInlineCatError(res.error || 'ক্যাটাগরি তৈরি ব্যর্থ হয়েছে');
-                      }
+                    onClick={() => {
+                      void handleSaveInlineCategory();
                     }}
                     disabled={isCreatingCategory || !inlineCatName.trim()}
                     className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#16A34A] hover:bg-[#15803D] rounded-[8px] disabled:opacity-50 transition-colors cursor-pointer"
